@@ -13,29 +13,10 @@
 
 DF54CalcPlugin DF54Calc;
 
-constexpr DF54CalcPlugin::Preset DF54CalcPlugin::PRESETS[DF54CalcPlugin::PRESET_COUNT];
-
 namespace {
 constexpr const char *PREFS_NAMESPACE = "df54calc";
 constexpr const char *KEY_MICRONS = "microns";
 constexpr unsigned long SAVE_DEBOUNCE_MS = 1000;
-
-struct BrewMethodRange {
-    const char *name;
-    int minMicrons;
-    int maxMicrons;
-};
-
-// Matches BrewMethod ranges in Df54Calculator.kt
-constexpr BrewMethodRange BREW_METHODS[] = {
-    {"Turkish", 110, 215},
-    {"Espresso", 180, 375},
-    {"Moka Pot", 360, 550},
-    {"AeroPress", 350, 600},
-    {"Pour-Over", 410, 700},
-    {"French Press", 700, 900},
-    {"Cold Brew", 800, 900},
-};
 } // namespace
 
 void DF54CalcPlugin::setup(Controller *ctrl, PluginManager *) {
@@ -65,27 +46,6 @@ float DF54CalcPlugin::micronsToDial(int microns) {
 
 float DF54CalcPlugin::calculateDialSetting() const { return micronsToDial(targetMicrons); }
 
-const char *DF54CalcPlugin::brewZoneForMicrons(int microns) {
-    if (microns < MIN_MICRONS)
-        return "Below min (110 um)";
-    if (microns > MAX_MICRONS)
-        return "Above max (900 um)";
-
-    const char *bestName = "";
-    float bestDist = 1e9f;
-    for (const auto &method : BREW_METHODS) {
-        if (microns >= method.minMicrons && microns <= method.maxMicrons) {
-            const float midpoint = (method.minMicrons + method.maxMicrons) * 0.5f;
-            const float dist = std::fabs(static_cast<float>(microns) - midpoint);
-            if (dist < bestDist) {
-                bestDist = dist;
-                bestName = method.name;
-            }
-        }
-    }
-    return bestName;
-}
-
 void DF54CalcPlugin::loadSettings() {
     Preferences prefs;
     if (!prefs.begin(PREFS_NAMESPACE, true)) {
@@ -95,7 +55,7 @@ void DF54CalcPlugin::loadSettings() {
     prefs.end();
 
     if (savedMicrons >= MIN_MICRONS && savedMicrons <= MAX_MICRONS) {
-        targetMicrons = savedMicrons;
+        targetMicrons = ((savedMicrons + STEP_MICRONS / 2) / STEP_MICRONS) * STEP_MICRONS;
     }
 }
 
@@ -113,9 +73,10 @@ void DF54CalcPlugin::markDirtySave() {
     lastChangeMs = millis();
 }
 
-void DF54CalcPlugin::adjustMicrons(int delta) { setMicrons(targetMicrons + delta); }
+void DF54CalcPlugin::adjustMicrons(int delta) { setMicrons(targetMicrons + delta, false); }
 
-void DF54CalcPlugin::setMicrons(int microns) {
+void DF54CalcPlugin::setMicrons(int microns, bool fromSlider) {
+    microns = ((microns + STEP_MICRONS / 2) / STEP_MICRONS) * STEP_MICRONS;
     if (microns < MIN_MICRONS)
         microns = MIN_MICRONS;
     if (microns > MAX_MICRONS)
@@ -125,8 +86,7 @@ void DF54CalcPlugin::setMicrons(int microns) {
     targetMicrons = microns;
     markDirtySave();
 #ifndef GAGGIMATE_HEADLESS
-    updateLabels();
-    applyColors();
+    updateLabels(!fromSlider);
 #endif
 }
 
@@ -153,13 +113,10 @@ void DF54CalcPlugin::clearWidgetRefs() {
     root = nullptr;
     titleLabel = nullptr;
     dialLabel = nullptr;
-    zoneLabel = nullptr;
     micronLabel = nullptr;
     micronMinusBtn = nullptr;
     micronPlusBtn = nullptr;
-    for (int i = 0; i < PRESET_COUNT; ++i) {
-        presetBtns[i] = nullptr;
-    }
+    micronSlider = nullptr;
 }
 
 void DF54CalcPlugin::onRootDeleteCb(lv_event_t *e) {
@@ -169,15 +126,24 @@ void DF54CalcPlugin::onRootDeleteCb(lv_event_t *e) {
     }
 }
 
+void DF54CalcPlugin::onSliderChangedCb(lv_event_t *e) {
+    auto *self = static_cast<DF54CalcPlugin *>(lv_event_get_user_data(e));
+    if (self == nullptr)
+        return;
+    lv_obj_t *slider = lv_event_get_target(e);
+    const int stepVal = static_cast<int>(lv_slider_get_value(slider));
+    self->setMicrons(stepVal * STEP_MICRONS, true);
+}
+
 void DF54CalcPlugin::onMicronMinusCb(lv_event_t *e) {
     auto *self = static_cast<DF54CalcPlugin *>(lv_event_get_user_data(e));
     if (self == nullptr)
         return;
     const lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_SHORT_CLICKED) {
-        self->adjustMicrons(-STEP_TAP_UM);
+        self->adjustMicrons(-STEP_MICRONS);
     } else if (code == LV_EVENT_LONG_PRESSED || code == LV_EVENT_LONG_PRESSED_REPEAT) {
-        self->adjustMicrons(-STEP_HOLD_UM);
+        self->adjustMicrons(-STEP_HOLD_MICRONS);
     }
 }
 
@@ -187,22 +153,9 @@ void DF54CalcPlugin::onMicronPlusCb(lv_event_t *e) {
         return;
     const lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_SHORT_CLICKED) {
-        self->adjustMicrons(STEP_TAP_UM);
+        self->adjustMicrons(STEP_MICRONS);
     } else if (code == LV_EVENT_LONG_PRESSED || code == LV_EVENT_LONG_PRESSED_REPEAT) {
-        self->adjustMicrons(STEP_HOLD_UM);
-    }
-}
-
-void DF54CalcPlugin::onPresetCb(lv_event_t *e) {
-    auto *self = static_cast<DF54CalcPlugin *>(lv_event_get_user_data(e));
-    if (self == nullptr)
-        return;
-    lv_obj_t *target = lv_event_get_target(e);
-    for (int i = 0; i < PRESET_COUNT; ++i) {
-        if (self->presetBtns[i] == target) {
-            self->setMicrons(PRESETS[i].microns);
-            break;
-        }
+        self->adjustMicrons(STEP_HOLD_MICRONS);
     }
 }
 
@@ -211,7 +164,7 @@ void DF54CalcPlugin::attachToGrindScreen() {
         return;
     }
     if (root != nullptr && lv_obj_get_parent(root) == objects.grind_screen) {
-        updateLabels();
+        updateLabels(false);
         applyColors();
         return;
     }
@@ -236,22 +189,17 @@ void DF54CalcPlugin::attachToGrindScreen() {
     // Title
     titleLabel = lv_label_create(root);
     lv_label_set_text(titleLabel, "DF54 Grind");
-    lv_obj_set_style_text_font(titleLabel, &lv_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_align(titleLabel, LV_ALIGN_CENTER, 0, -120);
+    lv_obj_set_style_text_font(titleLabel, &lv_font_montserrat_24, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_align(titleLabel, LV_ALIGN_CENTER, 0, -114);
 
-    // Big DF54 dial readout
+    // Large DF54 dial readout
     dialLabel = lv_label_create(root);
     lv_obj_set_style_text_font(dialLabel, &lv_font_montserrat_34, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_align(dialLabel, LV_ALIGN_CENTER, 0, -64);
+    lv_obj_align(dialLabel, LV_ALIGN_CENTER, 0, -54);
 
-    // Brew zone subtitle
-    zoneLabel = lv_label_create(root);
-    lv_obj_set_style_text_font(zoneLabel, &lv_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_align(zoneLabel, LV_ALIGN_CENTER, 0, -26);
-
-    // Micron input row: [ - ]  250 um  [ + ]
-    micronMinusBtn = createStyledButton(root, 58, 48, "-", &lv_font_montserrat_24, 14);
-    lv_obj_align(micronMinusBtn, LV_ALIGN_CENTER, -104, 28);
+    // Large micron adjustment row: [ - ]   250 um   [ + ]
+    micronMinusBtn = createStyledButton(root, 68, 56, "-", &lv_font_montserrat_34, 16);
+    lv_obj_align(micronMinusBtn, LV_ALIGN_CENTER, -112, 14);
     lv_obj_add_event_cb(micronMinusBtn, onMicronMinusCb, LV_EVENT_SHORT_CLICKED, this);
     lv_obj_add_event_cb(micronMinusBtn, onMicronMinusCb, LV_EVENT_LONG_PRESSED, this);
     lv_obj_add_event_cb(micronMinusBtn, onMicronMinusCb, LV_EVENT_LONG_PRESSED_REPEAT, this);
@@ -259,36 +207,28 @@ void DF54CalcPlugin::attachToGrindScreen() {
     micronLabel = lv_label_create(root);
     lv_obj_set_style_text_font(micronLabel, &lv_font_montserrat_24, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_align(micronLabel, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_align(micronLabel, LV_ALIGN_CENTER, 0, 28);
+    lv_obj_align(micronLabel, LV_ALIGN_CENTER, 0, 14);
 
-    micronPlusBtn = createStyledButton(root, 58, 48, "+", &lv_font_montserrat_24, 14);
-    lv_obj_align(micronPlusBtn, LV_ALIGN_CENTER, 104, 28);
+    micronPlusBtn = createStyledButton(root, 68, 56, "+", &lv_font_montserrat_34, 16);
+    lv_obj_align(micronPlusBtn, LV_ALIGN_CENTER, 112, 14);
     lv_obj_add_event_cb(micronPlusBtn, onMicronPlusCb, LV_EVENT_SHORT_CLICKED, this);
     lv_obj_add_event_cb(micronPlusBtn, onMicronPlusCb, LV_EVENT_LONG_PRESSED, this);
     lv_obj_add_event_cb(micronPlusBtn, onMicronPlusCb, LV_EVENT_LONG_PRESSED_REPEAT, this);
 
-    // Quick brew-method presets row
-    lv_obj_t *presetRow = lv_obj_create(root);
-    lv_obj_set_size(presetRow, 276, 44);
-    lv_obj_align(presetRow, LV_ALIGN_CENTER, 0, 92);
-    lv_obj_set_style_bg_opa(presetRow, LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_border_width(presetRow, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_pad_top(presetRow, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_pad_bottom(presetRow, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_pad_left(presetRow, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_pad_right(presetRow, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_layout(presetRow, LV_LAYOUT_FLEX, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_flex_flow(presetRow, LV_FLEX_FLOW_ROW, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_flex_main_place(presetRow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_flex_cross_place(presetRow, LV_FLEX_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_clear_flag(presetRow, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    // Large 10 um-step slider (range 11..90 -> 110..900 um)
+    micronSlider = lv_slider_create(root);
+    lv_obj_set_size(micronSlider, 256, 20);
+    lv_obj_align(micronSlider, LV_ALIGN_CENTER, 0, 86);
+    lv_slider_set_range(micronSlider, MIN_MICRONS / STEP_MICRONS, MAX_MICRONS / STEP_MICRONS);
+    lv_obj_set_ext_click_area(micronSlider, 20);
+    lv_obj_set_style_radius(micronSlider, LV_RADIUS_CIRCLE, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_radius(micronSlider, LV_RADIUS_CIRCLE, LV_PART_INDICATOR | LV_STATE_DEFAULT);
+    lv_obj_set_style_radius(micronSlider, LV_RADIUS_CIRCLE, LV_PART_KNOB | LV_STATE_DEFAULT);
+    lv_obj_set_style_pad_all(micronSlider, 10, LV_PART_KNOB | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_width(micronSlider, 3, LV_PART_KNOB | LV_STATE_DEFAULT);
+    lv_obj_add_event_cb(micronSlider, onSliderChangedCb, LV_EVENT_VALUE_CHANGED, this);
 
-    for (int i = 0; i < PRESET_COUNT; ++i) {
-        presetBtns[i] = createStyledButton(presetRow, 62, 36, PRESETS[i].label, &lv_font_montserrat_14, 10);
-        lv_obj_add_event_cb(presetBtns[i], onPresetCb, LV_EVENT_CLICKED, this);
-    }
-
-    updateLabels();
+    updateLabels(false);
     applyColors();
 }
 
@@ -298,7 +238,7 @@ void DF54CalcPlugin::refreshTheme() {
     }
 }
 
-void DF54CalcPlugin::updateLabels() {
+void DF54CalcPlugin::updateLabels(bool animateSlider) {
     if (root == nullptr) {
         return;
     }
@@ -312,10 +252,15 @@ void DF54CalcPlugin::updateLabels() {
     }
     lv_label_set_text(dialLabel, buf);
 
-    lv_label_set_text(zoneLabel, brewZoneForMicrons(targetMicrons));
-
     snprintf(buf, sizeof(buf), "%d um", targetMicrons);
     lv_label_set_text(micronLabel, buf);
+
+    if (micronSlider != nullptr) {
+        const int desiredVal = targetMicrons / STEP_MICRONS;
+        if (lv_slider_get_value(micronSlider) != desiredVal) {
+            lv_slider_set_value(micronSlider, desiredVal, animateSlider ? LV_ANIM_ON : LV_ANIM_OFF);
+        }
+    }
 }
 
 void DF54CalcPlugin::applyColors() {
@@ -327,32 +272,37 @@ void DF54CalcPlugin::applyColors() {
     const lv_color_t bg = lv_color_hex(theme_colors[theme][1]);
     const lv_color_t accent = lv_color_hex(theme_colors[theme][2]);
     const lv_color_t muted = lv_color_hex(theme_colors[theme][3]);
-    const lv_color_t surface = bg;
 
     lv_obj_set_style_text_color(titleLabel, fg, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_color(dialLabel, accent, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_text_color(zoneLabel, muted, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_color(micronLabel, fg, LV_PART_MAIN | LV_STATE_DEFAULT);
 
-    auto styleBtn = [&](lv_obj_t *btn, bool highlighted) {
+    if (micronSlider != nullptr) {
+        lv_obj_set_style_bg_color(micronSlider, muted, LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_bg_opa(micronSlider, LV_OPA_30, LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_bg_color(micronSlider, accent, LV_PART_INDICATOR | LV_STATE_DEFAULT);
+        lv_obj_set_style_bg_opa(micronSlider, LV_OPA_COVER, LV_PART_INDICATOR | LV_STATE_DEFAULT);
+        lv_obj_set_style_bg_color(micronSlider, fg, LV_PART_KNOB | LV_STATE_DEFAULT);
+        lv_obj_set_style_bg_opa(micronSlider, LV_OPA_COVER, LV_PART_KNOB | LV_STATE_DEFAULT);
+        lv_obj_set_style_border_color(micronSlider, bg, LV_PART_KNOB | LV_STATE_DEFAULT);
+        lv_obj_set_style_border_opa(micronSlider, LV_OPA_COVER, LV_PART_KNOB | LV_STATE_DEFAULT);
+    }
+
+    auto styleBtn = [&](lv_obj_t *btn) {
         if (btn == nullptr)
             return;
-        lv_obj_set_style_bg_color(btn, highlighted ? fg : surface, LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_bg_color(btn, bg, LV_PART_MAIN | LV_STATE_DEFAULT);
         lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
-        lv_obj_set_style_border_color(btn, highlighted ? fg : muted, LV_PART_MAIN | LV_STATE_DEFAULT);
-        lv_obj_set_style_border_opa(btn, highlighted ? LV_OPA_COVER : LV_OPA_60, LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_border_color(btn, muted, LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_border_opa(btn, LV_OPA_60, LV_PART_MAIN | LV_STATE_DEFAULT);
         lv_obj_t *lbl = lv_obj_get_child(btn, 0);
         if (lbl != nullptr) {
-            lv_obj_set_style_text_color(lbl, highlighted ? bg : fg, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_text_color(lbl, fg, LV_PART_MAIN | LV_STATE_DEFAULT);
         }
     };
 
-    styleBtn(micronMinusBtn, false);
-    styleBtn(micronPlusBtn, false);
-
-    for (int i = 0; i < PRESET_COUNT; ++i) {
-        styleBtn(presetBtns[i], targetMicrons == PRESETS[i].microns);
-    }
+    styleBtn(micronMinusBtn);
+    styleBtn(micronPlusBtn);
 }
 
 #endif // GAGGIMATE_HEADLESS

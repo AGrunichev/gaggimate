@@ -19,20 +19,8 @@ class DF54CalcPlugin : public Plugin {
     static constexpr int MIN_MICRONS = 110;
     static constexpr int MAX_MICRONS = 900;
     static constexpr int DEFAULT_MICRONS = 250;
-    static constexpr int STEP_TAP_UM = 10;
-    static constexpr int STEP_HOLD_UM = 50;
-
-    struct Preset {
-        const char *label;
-        int microns;
-    };
-    static constexpr int PRESET_COUNT = 4;
-    static constexpr Preset PRESETS[PRESET_COUNT] = {
-        {"Esp", 250},
-        {"Aero", 480},
-        {"V60", 600},
-        {"FrP", 780},
-    };
+    static constexpr int STEP_MICRONS = 10;
+    static constexpr int STEP_HOLD_MICRONS = 50;
 
     void setup(Controller *controller, PluginManager *pluginManager) override;
     void loop() override;
@@ -40,10 +28,9 @@ class DF54CalcPlugin : public Plugin {
     bool isActive() const;
     float calculateDialSetting() const;
     static float micronsToDial(int microns);
-    static const char *brewZoneForMicrons(int microns);
 
     void adjustMicrons(int delta);
-    void setMicrons(int microns);
+    void setMicrons(int microns, bool fromSlider = false);
 
 #ifndef GAGGIMATE_HEADLESS
     void attachToGrindScreen();
@@ -56,23 +43,22 @@ class DF54CalcPlugin : public Plugin {
     void markDirtySave();
 
 #ifndef GAGGIMATE_HEADLESS
-    void updateLabels();
+    void updateLabels(bool animateSlider = false);
     void applyColors();
     void clearWidgetRefs();
 
+    static void onSliderChangedCb(lv_event_t *e);
     static void onMicronMinusCb(lv_event_t *e);
     static void onMicronPlusCb(lv_event_t *e);
-    static void onPresetCb(lv_event_t *e);
     static void onRootDeleteCb(lv_event_t *e);
 
     lv_obj_t *root = nullptr;
     lv_obj_t *titleLabel = nullptr;
     lv_obj_t *dialLabel = nullptr;
-    lv_obj_t *zoneLabel = nullptr;
     lv_obj_t *micronLabel = nullptr;
     lv_obj_t *micronMinusBtn = nullptr;
     lv_obj_t *micronPlusBtn = nullptr;
-    lv_obj_t *presetBtns[PRESET_COUNT] = {nullptr};
+    lv_obj_t *micronSlider = nullptr;
 #endif
 
     Controller *controller = nullptr;
