@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <Preferences.h>
+#include <cmath>
 #include <cstdio>
 #include <display/core/Controller.h>
 
@@ -19,23 +20,22 @@ constexpr const char *PREFS_NAMESPACE = "df54calc";
 constexpr const char *KEY_MICRONS = "microns";
 constexpr unsigned long SAVE_DEBOUNCE_MS = 1000;
 
-// Calibrated DF54 particle-size (um) -> true-zeroed dial setting (0-90) curve.
-struct CurvePoint {
-    int microns;
-    float dial;
+struct BrewMethodRange {
+    const char *name;
+    int minMicrons;
+    int maxMicrons;
 };
 
-constexpr CurvePoint DF54_CURVE[] = {
-    {50, 2.0f},   // Turkish
-    {110, 5.0f},  // Turkish / Espresso boundary
-    {200, 13.5f}, // Espresso sweet spot
-    {300, 25.0f}, // Espresso / Moka boundary
-    {450, 43.0f}, // AeroPress / Pour-Over boundary
-    {700, 70.0f}, // Pour-Over / French Press boundary
-    {850, 85.0f}, // French Press / Cold Brew
-    {900, 90.0f}, // Max printed dial
+// Matches BrewMethod ranges in Df54Calculator.kt
+constexpr BrewMethodRange BREW_METHODS[] = {
+    {"Turkish", 110, 215},
+    {"Espresso", 180, 375},
+    {"Moka Pot", 360, 550},
+    {"AeroPress", 350, 600},
+    {"Pour-Over", 410, 700},
+    {"French Press", 700, 900},
+    {"Cold Brew", 800, 900},
 };
-constexpr size_t DF54_CURVE_LEN = sizeof(DF54_CURVE) / sizeof(DF54_CURVE[0]);
 } // namespace
 
 void DF54CalcPlugin::setup(Controller *ctrl, PluginManager *) {
@@ -59,34 +59,31 @@ bool DF54CalcPlugin::isActive() const {
 }
 
 float DF54CalcPlugin::micronsToDial(int microns) {
-    if (microns <= DF54_CURVE[0].microns) {
-        return DF54_CURVE[0].dial;
-    }
-    for (size_t i = 1; i < DF54_CURVE_LEN; ++i) {
-        if (microns <= DF54_CURVE[i].microns) {
-            const CurvePoint &a = DF54_CURVE[i - 1];
-            const CurvePoint &b = DF54_CURVE[i];
-            const float t = static_cast<float>(microns - a.microns) / static_cast<float>(b.microns - a.microns);
-            return a.dial + t * (b.dial - a.dial);
-        }
-    }
-    return DF54_CURVE[DF54_CURVE_LEN - 1].dial;
+    const float dial = (static_cast<float>(microns) - MIN_OUTPUT_MICRONS) / MICRONS_PER_DIAL_STEP;
+    return dial < MIN_DIAL_SETTING ? MIN_DIAL_SETTING : dial;
 }
 
 float DF54CalcPlugin::calculateDialSetting() const { return micronsToDial(targetMicrons); }
 
 const char *DF54CalcPlugin::brewZoneForMicrons(int microns) {
-    if (microns < 110)
-        return "Turkish";
-    if (microns <= 300)
-        return "Espresso";
-    if (microns <= 450)
-        return "Moka / AeroPress";
-    if (microns <= 700)
-        return "Pour-Over / V60";
-    if (microns <= 850)
-        return "French Press";
-    return "Cold Brew";
+    if (microns < MIN_MICRONS)
+        return "Below min (110 um)";
+    if (microns > MAX_MICRONS)
+        return "Above max (900 um)";
+
+    const char *bestName = "";
+    float bestDist = 1e9f;
+    for (const auto &method : BREW_METHODS) {
+        if (microns >= method.minMicrons && microns <= method.maxMicrons) {
+            const float midpoint = (method.minMicrons + method.maxMicrons) * 0.5f;
+            const float dist = std::fabs(static_cast<float>(microns) - midpoint);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestName = method.name;
+            }
+        }
+    }
+    return bestName;
 }
 
 void DF54CalcPlugin::loadSettings() {
@@ -252,7 +249,7 @@ void DF54CalcPlugin::attachToGrindScreen() {
     lv_obj_set_style_text_font(zoneLabel, &lv_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_align(zoneLabel, LV_ALIGN_CENTER, 0, -26);
 
-    // Micron input row: [ - ]  200 um  [ + ]
+    // Micron input row: [ - ]  250 um  [ + ]
     micronMinusBtn = createStyledButton(root, 58, 48, "-", &lv_font_montserrat_24, 14);
     lv_obj_align(micronMinusBtn, LV_ALIGN_CENTER, -104, 28);
     lv_obj_add_event_cb(micronMinusBtn, onMicronMinusCb, LV_EVENT_SHORT_CLICKED, this);
@@ -307,8 +304,12 @@ void DF54CalcPlugin::updateLabels() {
     }
 
     char buf[32];
-    const float dial = calculateDialSetting();
-    snprintf(buf, sizeof(buf), "%.1f", dial);
+    const float roundedTenths = std::round(calculateDialSetting() * 10.0f) / 10.0f;
+    if (std::fabs(roundedTenths - std::round(roundedTenths)) < 0.01f) {
+        snprintf(buf, sizeof(buf), "%d", static_cast<int>(std::round(roundedTenths)));
+    } else {
+        snprintf(buf, sizeof(buf), "%.1f", roundedTenths);
+    }
     lv_label_set_text(dialLabel, buf);
 
     lv_label_set_text(zoneLabel, brewZoneForMicrons(targetMicrons));
@@ -326,7 +327,7 @@ void DF54CalcPlugin::applyColors() {
     const lv_color_t bg = lv_color_hex(theme_colors[theme][1]);
     const lv_color_t accent = lv_color_hex(theme_colors[theme][2]);
     const lv_color_t muted = lv_color_hex(theme_colors[theme][3]);
-    const lv_color_t surface = lv_color_hex(theme_colors[theme][9]);
+    const lv_color_t surface = bg;
 
     lv_obj_set_style_text_color(titleLabel, fg, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_color(dialLabel, accent, LV_PART_MAIN | LV_STATE_DEFAULT);

@@ -8,9 +8,17 @@
 
 class DF54CalcPlugin : public Plugin {
   public:
-    static constexpr int MIN_MICRONS = 50;
+    // Matches Df54Calculator.kt (110-900 um across 0-90 dial -> 8.7778 um/step)
+    static constexpr float MIN_DIAL_SETTING = 0.0f;
+    static constexpr float MAX_DIAL_SETTING = 90.0f;
+    static constexpr float MIN_OUTPUT_MICRONS = 110.0f;
+    static constexpr float MAX_OUTPUT_MICRONS = 900.0f;
+    static constexpr float MICRONS_PER_DIAL_STEP =
+        (MAX_OUTPUT_MICRONS - MIN_OUTPUT_MICRONS) / (MAX_DIAL_SETTING - MIN_DIAL_SETTING);
+
+    static constexpr int MIN_MICRONS = 110;
     static constexpr int MAX_MICRONS = 900;
-    static constexpr int DEFAULT_MICRONS = 200;
+    static constexpr int DEFAULT_MICRONS = 250;
     static constexpr int STEP_TAP_UM = 10;
     static constexpr int STEP_HOLD_UM = 50;
 
@@ -20,10 +28,10 @@ class DF54CalcPlugin : public Plugin {
     };
     static constexpr int PRESET_COUNT = 4;
     static constexpr Preset PRESETS[PRESET_COUNT] = {
-        {"Esp", 200},
-        {"Aero", 400},
-        {"V60", 550},
-        {"FrP", 800},
+        {"Esp", 250},
+        {"Aero", 480},
+        {"V60", 600},
+        {"FrP", 780},
     };
 
     void setup(Controller *controller, PluginManager *pluginManager) override;
