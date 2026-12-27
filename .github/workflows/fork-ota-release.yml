@@ -1,0 +1,189 @@
+name: Fork OTA Sync & Release
+
+on:
+  # Check upstream jniebuhr/gaggimate daily for new official v* releases
+  schedule:
+    - cron: '0 6 * * *'
+  # Also build & publish whenever you push a v* tag manually (e.g. v1.11.1-df54.1)
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Specific upstream tag to sync (leave empty for latest official release)'
+        required: false
+        default: ''
+      force_rebuild:
+        description: 'Rebuild & overwrite release even if tag already exists on this fork'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-ota-release
+  cancel-in-progress: false
+
+jobs:
+  sync-upstream:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.sync.outputs.should_build }}
+      release_tag: ${{ steps.sync.outputs.release_tag }}
+    steps:
+      - name: Checkout fork branch
+        uses: actions/checkout@v4
+        with:
+          ref: df54-plugin
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check upstream release and rebase DF54 plugin
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.upstream_tag }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$(gh api repos/jniebuhr/gaggimate/releases/latest --jq .tag_name)"
+          fi
+          echo "Target upstream tag: $TAG"
+
+          if [[ "$FORCE_REBUILD" != "true" ]] && gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists on this fork; nothing to do."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/jniebuhr/gaggimate.git
+          # Fetch upstream tags under a separate ref namespace so they never collide with fork tags
+          git fetch upstream master '+refs/tags/v*:refs/tags/upstream/v*'
+
+          if ! git rev-parse --verify "refs/tags/upstream/${TAG}" >/dev/null 2>&1; then
+            echo "Upstream tag $TAG not found in jniebuhr/gaggimate" >&2
+            exit 1
+          fi
+
+          # Locate the newest commit on df54-plugin that belongs to upstream history
+          UPSTREAM_BASE=""
+          for commit in $(git rev-list --max-count=100 HEAD); do
+            if git merge-base --is-ancestor "$commit" upstream/master 2>/dev/null; then
+              UPSTREAM_BASE="$commit"
+              break
+            fi
+            for utag in $(git for-each-ref --format='%(refname)' refs/tags/upstream/); do
+              if git merge-base --is-ancestor "$commit" "$utag" 2>/dev/null; then
+                UPSTREAM_BASE="$commit"
+                break 2
+              fi
+            done
+          done
+
+          if [[ -z "$UPSTREAM_BASE" ]]; then
+            echo "Could not determine upstream base commit on df54-plugin branch" >&2
+            exit 1
+          fi
+
+          echo "Rebasing df54-plugin commits after ${UPSTREAM_BASE} onto upstream/${TAG}..."
+          git rebase --onto "refs/tags/upstream/${TAG}" "$UPSTREAM_BASE" df54-plugin
+
+          git push --force-with-lease origin df54-plugin
+          git tag -f "$TAG" HEAD
+          git push --force origin "refs/tags/${TAG}"
+
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  build-and-release:
+    needs: sync-upstream
+    if: always() && (github.event_name == 'push' || needs.sync-upstream.outputs.should_build == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine target tag
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ needs.sync-upstream.outputs.release_tag }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          fetch-tags: true
+          fetch-depth: 0
+          submodules: 'recursive'
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.platformio/.cache
+          key: ${{ runner.os }}-pio-fork
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install PlatformIO Core
+        run: pip install --upgrade platformio
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Prepare version metadata
+        run: |
+          mkdir -p out
+          echo "${{ steps.meta.outputs.tag }}" > out/version.txt
+
+      - name: Build embedded WebUI
+        run: ./scripts/build_webui.sh
+
+      - name: Build controller firmware
+        run: |
+          pio run -e controller
+          cp .pio/build/controller/firmware.bin out/board-firmware.bin
+          cp .pio/build/controller/partitions.bin out/board-partitions.bin
+          cp .pio/build/controller/bootloader.bin out/board-bootloader.bin
+
+      - name: Build display filesystem & firmware (with DF54 plugin)
+        run: |
+          pio run -t buildfs -e display
+          cp .pio/build/display/littlefs.bin out/display-filesystem.bin
+          pio run -e display
+          cp .pio/build/display/firmware.bin out/display-firmware.bin
+          cp .pio/build/display/partitions.bin out/display-partitions.bin
+          cp .pio/build/display/bootloader.bin out/display-bootloader.bin
+
+      - name: Publish GitHub Release for GaggiMate OTA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          NOTES="Synced with official GaggiMate \`${TAG}\` + DF54 Grind Size Calculator plugin."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/*.bin out/version.txt --clobber
+          else
+            gh release create "$TAG" out/*.bin out/version.txt \
+              --title "${TAG} (DF54 Fork)" \
+              --notes "$NOTES"
+          fi
