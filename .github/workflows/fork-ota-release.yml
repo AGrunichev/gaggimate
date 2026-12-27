@@ -14,6 +14,10 @@ on:
         description: 'Specific upstream tag to sync (leave empty for latest official release)'
         required: false
         default: ''
+      release_tag:
+        description: 'Optional custom release tag for fork hotfixes (e.g. v1.10.1-df54r1; leave empty to match upstream tag)'
+        required: false
+        default: ''
       force_rebuild:
         description: 'Rebuild & overwrite release even if tag already exists on this fork'
         type: boolean
@@ -47,19 +51,21 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.upstream_tag }}
+          CUSTOM_RELEASE_TAG: ${{ inputs.release_tag }}
           FORCE_REBUILD: ${{ inputs.force_rebuild }}
         run: |
           set -euo pipefail
 
           if [[ -n "$INPUT_TAG" ]]; then
-            TAG="$INPUT_TAG"
+            UPSTREAM_TAG="$INPUT_TAG"
           else
-            TAG="$(gh api repos/jniebuhr/gaggimate/releases/latest --jq .tag_name)"
+            UPSTREAM_TAG="$(gh api repos/jniebuhr/gaggimate/releases/latest --jq .tag_name)"
           fi
-          echo "Target upstream tag: $TAG"
+          RELEASE_TAG="${CUSTOM_RELEASE_TAG:-$UPSTREAM_TAG}"
+          echo "Target upstream tag: $UPSTREAM_TAG | Release tag: $RELEASE_TAG"
 
-          if [[ "$FORCE_REBUILD" != "true" ]] && gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists on this fork; nothing to do."
+          if [[ "$FORCE_REBUILD" != "true" ]] && gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists on this fork; nothing to do."
             echo "should_build=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -71,8 +77,8 @@ jobs:
           # Fetch upstream tags under a separate ref namespace so they never collide with fork tags
           git fetch upstream master '+refs/tags/v*:refs/tags/upstream/v*'
 
-          if ! git rev-parse --verify "refs/tags/upstream/${TAG}" >/dev/null 2>&1; then
-            echo "Upstream tag $TAG not found in jniebuhr/gaggimate" >&2
+          if ! git rev-parse --verify "refs/tags/upstream/${UPSTREAM_TAG}" >/dev/null 2>&1; then
+            echo "Upstream tag $UPSTREAM_TAG not found in jniebuhr/gaggimate" >&2
             exit 1
           fi
 
@@ -96,15 +102,15 @@ jobs:
             exit 1
           fi
 
-          echo "Rebasing df54-plugin commits after ${UPSTREAM_BASE} onto upstream/${TAG}..."
-          git rebase --onto "refs/tags/upstream/${TAG}" "$UPSTREAM_BASE" df54-plugin
+          echo "Rebasing df54-plugin commits after ${UPSTREAM_BASE} onto upstream/${UPSTREAM_TAG}..."
+          git rebase --onto "refs/tags/upstream/${UPSTREAM_TAG}" "$UPSTREAM_BASE" df54-plugin
 
           git push --force-with-lease origin df54-plugin
-          git tag -f "$TAG" HEAD
-          git push --force origin "refs/tags/${TAG}"
+          git tag -f "$RELEASE_TAG" HEAD
+          git push --force origin "refs/tags/${RELEASE_TAG}"
 
           echo "should_build=true" >> "$GITHUB_OUTPUT"
-          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
 
   build-and-release:
     needs: sync-upstream
