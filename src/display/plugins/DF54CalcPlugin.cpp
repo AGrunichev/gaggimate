@@ -2,7 +2,6 @@
 
 #include <Arduino.h>
 #include <Preferences.h>
-#include <cmath>
 #include <cstdio>
 #include <display/core/Controller.h>
 
@@ -18,8 +17,25 @@ constexpr DF54CalcPlugin::Preset DF54CalcPlugin::PRESETS[DF54CalcPlugin::PRESET_
 namespace {
 constexpr const char *PREFS_NAMESPACE = "df54calc";
 constexpr const char *KEY_MICRONS = "microns";
-constexpr const char *KEY_ZERO = "zero";
 constexpr unsigned long SAVE_DEBOUNCE_MS = 1000;
+
+// Calibrated DF54 particle-size (um) -> true-zeroed dial setting (0-90) curve.
+struct CurvePoint {
+    int microns;
+    float dial;
+};
+
+constexpr CurvePoint DF54_CURVE[] = {
+    {50, 2.0f},   // Turkish
+    {110, 5.0f},  // Turkish / Espresso boundary
+    {200, 13.5f}, // Espresso sweet spot
+    {300, 25.0f}, // Espresso / Moka boundary
+    {450, 43.0f}, // AeroPress / Pour-Over boundary
+    {700, 70.0f}, // Pour-Over / French Press boundary
+    {850, 85.0f}, // French Press / Cold Brew
+    {900, 90.0f}, // Max printed dial
+};
+constexpr size_t DF54_CURVE_LEN = sizeof(DF54_CURVE) / sizeof(DF54_CURVE[0]);
 } // namespace
 
 void DF54CalcPlugin::setup(Controller *ctrl, PluginManager *) {
@@ -42,20 +58,35 @@ bool DF54CalcPlugin::isActive() const {
     return !controller->getSettings().isSmartGrindActive();
 }
 
-float DF54CalcPlugin::calculateDialSetting() const {
-    return zeroOffset + (static_cast<float>(targetMicrons) / MICRONS_PER_MARK);
+float DF54CalcPlugin::micronsToDial(int microns) {
+    if (microns <= DF54_CURVE[0].microns) {
+        return DF54_CURVE[0].dial;
+    }
+    for (size_t i = 1; i < DF54_CURVE_LEN; ++i) {
+        if (microns <= DF54_CURVE[i].microns) {
+            const CurvePoint &a = DF54_CURVE[i - 1];
+            const CurvePoint &b = DF54_CURVE[i];
+            const float t = static_cast<float>(microns - a.microns) / static_cast<float>(b.microns - a.microns);
+            return a.dial + t * (b.dial - a.dial);
+        }
+    }
+    return DF54_CURVE[DF54_CURVE_LEN - 1].dial;
 }
 
+float DF54CalcPlugin::calculateDialSetting() const { return micronsToDial(targetMicrons); }
+
 const char *DF54CalcPlugin::brewZoneForMicrons(int microns) {
-    if (microns < 120)
+    if (microns < 110)
         return "Turkish";
     if (microns <= 300)
         return "Espresso";
-    if (microns <= 460)
+    if (microns <= 450)
         return "Moka / AeroPress";
-    if (microns <= 680)
+    if (microns <= 700)
         return "Pour-Over / V60";
-    return "French Press / Coarse";
+    if (microns <= 850)
+        return "French Press";
+    return "Cold Brew";
 }
 
 void DF54CalcPlugin::loadSettings() {
@@ -64,14 +95,10 @@ void DF54CalcPlugin::loadSettings() {
         return;
     }
     const int savedMicrons = prefs.getInt(KEY_MICRONS, DEFAULT_MICRONS);
-    const float savedZero = prefs.getFloat(KEY_ZERO, 0.0f);
     prefs.end();
 
     if (savedMicrons >= MIN_MICRONS && savedMicrons <= MAX_MICRONS) {
         targetMicrons = savedMicrons;
-    }
-    if (!std::isnan(savedZero) && savedZero >= MIN_ZERO_OFFSET && savedZero <= MAX_ZERO_OFFSET) {
-        zeroOffset = savedZero;
     }
 }
 
@@ -81,7 +108,6 @@ void DF54CalcPlugin::saveSettings() {
         return;
     }
     prefs.putInt(KEY_MICRONS, targetMicrons);
-    prefs.putFloat(KEY_ZERO, zeroOffset);
     prefs.end();
 }
 
@@ -104,21 +130,6 @@ void DF54CalcPlugin::setMicrons(int microns) {
 #ifndef GAGGIMATE_HEADLESS
     updateLabels();
     applyColors();
-#endif
-}
-
-void DF54CalcPlugin::adjustZeroOffset(float delta) {
-    float next = std::round((zeroOffset + delta) * 2.0f) / 2.0f;
-    if (next < MIN_ZERO_OFFSET)
-        next = MIN_ZERO_OFFSET;
-    if (next > MAX_ZERO_OFFSET)
-        next = MAX_ZERO_OFFSET;
-    if (std::fabs(next - zeroOffset) < 0.01f)
-        return;
-    zeroOffset = next;
-    markDirtySave();
-#ifndef GAGGIMATE_HEADLESS
-    updateLabels();
 #endif
 }
 
@@ -152,9 +163,6 @@ void DF54CalcPlugin::clearWidgetRefs() {
     for (int i = 0; i < PRESET_COUNT; ++i) {
         presetBtns[i] = nullptr;
     }
-    zeroMinusBtn = nullptr;
-    zeroPlusBtn = nullptr;
-    zeroLabel = nullptr;
 }
 
 void DF54CalcPlugin::onRootDeleteCb(lv_event_t *e) {
@@ -201,20 +209,6 @@ void DF54CalcPlugin::onPresetCb(lv_event_t *e) {
     }
 }
 
-void DF54CalcPlugin::onZeroMinusCb(lv_event_t *e) {
-    auto *self = static_cast<DF54CalcPlugin *>(lv_event_get_user_data(e));
-    if (self != nullptr) {
-        self->adjustZeroOffset(-ZERO_STEP);
-    }
-}
-
-void DF54CalcPlugin::onZeroPlusCb(lv_event_t *e) {
-    auto *self = static_cast<DF54CalcPlugin *>(lv_event_get_user_data(e));
-    if (self != nullptr) {
-        self->adjustZeroOffset(ZERO_STEP);
-    }
-}
-
 void DF54CalcPlugin::attachToGrindScreen() {
     if (!isActive() || objects.grind_screen == nullptr) {
         return;
@@ -246,21 +240,21 @@ void DF54CalcPlugin::attachToGrindScreen() {
     titleLabel = lv_label_create(root);
     lv_label_set_text(titleLabel, "DF54 Grind");
     lv_obj_set_style_text_font(titleLabel, &lv_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_align(titleLabel, LV_ALIGN_CENTER, 0, -132);
+    lv_obj_align(titleLabel, LV_ALIGN_CENTER, 0, -120);
 
     // Big DF54 dial readout
     dialLabel = lv_label_create(root);
     lv_obj_set_style_text_font(dialLabel, &lv_font_montserrat_34, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_align(dialLabel, LV_ALIGN_CENTER, 0, -82);
+    lv_obj_align(dialLabel, LV_ALIGN_CENTER, 0, -64);
 
     // Brew zone subtitle
     zoneLabel = lv_label_create(root);
-    lv_obj_set_style_text_font(zoneLabel, &lv_font_montserrat_14, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_align(zoneLabel, LV_ALIGN_CENTER, 0, -48);
+    lv_obj_set_style_text_font(zoneLabel, &lv_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_align(zoneLabel, LV_ALIGN_CENTER, 0, -26);
 
     // Micron input row: [ - ]  200 um  [ + ]
     micronMinusBtn = createStyledButton(root, 58, 48, "-", &lv_font_montserrat_24, 14);
-    lv_obj_align(micronMinusBtn, LV_ALIGN_CENTER, -104, 2);
+    lv_obj_align(micronMinusBtn, LV_ALIGN_CENTER, -104, 28);
     lv_obj_add_event_cb(micronMinusBtn, onMicronMinusCb, LV_EVENT_SHORT_CLICKED, this);
     lv_obj_add_event_cb(micronMinusBtn, onMicronMinusCb, LV_EVENT_LONG_PRESSED, this);
     lv_obj_add_event_cb(micronMinusBtn, onMicronMinusCb, LV_EVENT_LONG_PRESSED_REPEAT, this);
@@ -268,18 +262,18 @@ void DF54CalcPlugin::attachToGrindScreen() {
     micronLabel = lv_label_create(root);
     lv_obj_set_style_text_font(micronLabel, &lv_font_montserrat_24, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_align(micronLabel, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_align(micronLabel, LV_ALIGN_CENTER, 0, 2);
+    lv_obj_align(micronLabel, LV_ALIGN_CENTER, 0, 28);
 
     micronPlusBtn = createStyledButton(root, 58, 48, "+", &lv_font_montserrat_24, 14);
-    lv_obj_align(micronPlusBtn, LV_ALIGN_CENTER, 104, 2);
+    lv_obj_align(micronPlusBtn, LV_ALIGN_CENTER, 104, 28);
     lv_obj_add_event_cb(micronPlusBtn, onMicronPlusCb, LV_EVENT_SHORT_CLICKED, this);
     lv_obj_add_event_cb(micronPlusBtn, onMicronPlusCb, LV_EVENT_LONG_PRESSED, this);
     lv_obj_add_event_cb(micronPlusBtn, onMicronPlusCb, LV_EVENT_LONG_PRESSED_REPEAT, this);
 
     // Quick brew-method presets row
     lv_obj_t *presetRow = lv_obj_create(root);
-    lv_obj_set_size(presetRow, 286, 44);
-    lv_obj_align(presetRow, LV_ALIGN_CENTER, 0, 62);
+    lv_obj_set_size(presetRow, 276, 44);
+    lv_obj_align(presetRow, LV_ALIGN_CENTER, 0, 92);
     lv_obj_set_style_bg_opa(presetRow, LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_border_width(presetRow, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_pad_top(presetRow, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
@@ -293,22 +287,9 @@ void DF54CalcPlugin::attachToGrindScreen() {
     lv_obj_clear_flag(presetRow, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 
     for (int i = 0; i < PRESET_COUNT; ++i) {
-        presetBtns[i] = createStyledButton(presetRow, 64, 36, PRESETS[i].label, &lv_font_montserrat_14, 10);
+        presetBtns[i] = createStyledButton(presetRow, 62, 36, PRESETS[i].label, &lv_font_montserrat_14, 10);
         lv_obj_add_event_cb(presetBtns[i], onPresetCb, LV_EVENT_CLICKED, this);
     }
-
-    // True Zero calibration row: [ - ]  Zero: +0.0  [ + ]
-    zeroMinusBtn = createStyledButton(root, 38, 32, "-", &lv_font_montserrat_18, 10);
-    lv_obj_align(zeroMinusBtn, LV_ALIGN_CENTER, -82, 114);
-    lv_obj_add_event_cb(zeroMinusBtn, onZeroMinusCb, LV_EVENT_CLICKED, this);
-
-    zeroLabel = lv_label_create(root);
-    lv_obj_set_style_text_font(zeroLabel, &lv_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_align(zeroLabel, LV_ALIGN_CENTER, 0, 114);
-
-    zeroPlusBtn = createStyledButton(root, 38, 32, "+", &lv_font_montserrat_18, 10);
-    lv_obj_align(zeroPlusBtn, LV_ALIGN_CENTER, 82, 114);
-    lv_obj_add_event_cb(zeroPlusBtn, onZeroPlusCb, LV_EVENT_CLICKED, this);
 
     updateLabels();
     applyColors();
@@ -330,14 +311,10 @@ void DF54CalcPlugin::updateLabels() {
     snprintf(buf, sizeof(buf), "%.1f", dial);
     lv_label_set_text(dialLabel, buf);
 
-    snprintf(buf, sizeof(buf), "%s  (%.2f um/mk)", brewZoneForMicrons(targetMicrons), MICRONS_PER_MARK);
-    lv_label_set_text(zoneLabel, buf);
+    lv_label_set_text(zoneLabel, brewZoneForMicrons(targetMicrons));
 
     snprintf(buf, sizeof(buf), "%d um", targetMicrons);
     lv_label_set_text(micronLabel, buf);
-
-    snprintf(buf, sizeof(buf), "Zero: %+.1f", zeroOffset);
-    lv_label_set_text(zeroLabel, buf);
 }
 
 void DF54CalcPlugin::applyColors() {
@@ -355,7 +332,6 @@ void DF54CalcPlugin::applyColors() {
     lv_obj_set_style_text_color(dialLabel, accent, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_color(zoneLabel, muted, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_color(micronLabel, fg, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_text_color(zeroLabel, muted, LV_PART_MAIN | LV_STATE_DEFAULT);
 
     auto styleBtn = [&](lv_obj_t *btn, bool highlighted) {
         if (btn == nullptr)
@@ -372,8 +348,6 @@ void DF54CalcPlugin::applyColors() {
 
     styleBtn(micronMinusBtn, false);
     styleBtn(micronPlusBtn, false);
-    styleBtn(zeroMinusBtn, false);
-    styleBtn(zeroPlusBtn, false);
 
     for (int i = 0; i < PRESET_COUNT; ++i) {
         styleBtn(presetBtns[i], targetMicrons == PRESETS[i].microns);
