@@ -14,6 +14,7 @@
 #endif
 #include <cmath>
 #include <display/main.h>
+#include <display/plugins/DF54CalcPlugin.h>
 #include <display/plugins/SmartDosePlugin.h>
 #include <display/ui/utils/effects.h>
 #include <esp32-hal-psram.h>
@@ -409,6 +410,9 @@ void DefaultUI::loop() {
     }
 
     ui_tick();
+    if (currentScreen == SCREEN_ID_GRIND_SCREEN && DF54Calc.isActive()) {
+        DF54Calc.attachToGrindScreen();
+    }
     // EEZ owns visibility. Pulse only the selected Automagic icon while not ready.
     // Restore every other icon so a state change cannot leave it dimmed.
     static uint32_t lastDoseBlinkUpdate = 0;
@@ -695,6 +699,9 @@ void DefaultUI::handleScreenChange() {
             setBrightness(settings.getMainBrightness());
         }
         eez_flow_set_screen(targetScreen, LV_SCR_LOAD_ANIM_NONE, 0, 0);
+        if (targetScreen == SCREEN_ID_GRIND_SCREEN && DF54Calc.isActive()) {
+            DF54Calc.attachToGrindScreen();
+        }
         // Dial widgets are created lazily by EEZ, so apply the current choice after
         // the new screen's pair of indicators exists.
         applyGaugeSetpointStyle(gaugeSetpointsInside);
@@ -777,7 +784,8 @@ void DefaultUI::updateState() {
     pressureAvailable = controller->getSystemInfo().capabilities.pressure ? 1 : 0;
     wifiConnected = WiFi.status() == WL_CONNECTED;
     grindAvailable = settings.isSmartGrindActive() ||
-                     (!controller->getSystemInfo().capabilities.dualBoiler && settings.getAltRelayFunction() == ALT_RELAY_GRIND);
+                     (!controller->getSystemInfo().capabilities.dualBoiler && settings.getAltRelayFunction() == ALT_RELAY_GRIND) ||
+                     DF54Calc.isActive();
     dualBoiler = controller->getSystemInfo().capabilities.dualBoiler ? 1 : 0;
 
     uiFlags.brew_adjustments(brewScreenState == BrewScreenState::Settings);
@@ -1448,6 +1456,7 @@ void DefaultUI::applyTheme() {
         // Via EEZ so its selected index updates too; on-demand screens (new profile) read it when created.
         static const char *const THEME_NAMES[] = {"Dark", "Light", "AmoledDark"};
         eez_flow_set_theme(THEME_NAMES[currentThemeMode]);
+        DF54Calc.refreshTheme();
         applyShotChartTheme();
         if (profileChart != nullptr) {
             for (int i = 0; i < 2; i++)
